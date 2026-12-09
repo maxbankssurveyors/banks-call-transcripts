@@ -1,0 +1,104 @@
+name: Daily call transcripts
+
+on:
+  schedule:
+    # 05:41 UTC every day = 05:41 UK in winter, 06:41 in summer
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "How many days back to look for recordings"
+        default: "14"
+      shards:
+        description: "Parallel batches (8-10 for a big backlog)"
+        default: "4"
+      dry_run:
+        description: "Dry run (print transcripts, don't upload)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: call-transcripts
+  cancel-in-progress: false
+
+env:
+  AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+  MAILBOX: ${{ vars.MAILBOX || 'maxwell@banks-surveyors.co.uk' }}
+  SHAREPOINT_SITE: ${{ vars.SHAREPOINT_SITE || 'bankssurveyors.sharepoint.com:/sites/BanksCharteredSurveyors' }}
+  BASE_FOLDER: ${{ vars.BASE_FOLDER || 'Banks Chartered surveyors/Call Transcripts' }}
+  WHISPER_MODEL: ${{ vars.WHISPER_MODEL || 'large-v3-turbo' }}
+  SUBJECT_KEYWORDS: ${{ vars.SUBJECT_KEYWORDS || 'recording' }}
+  LOOKBACK_DAYS: ${{ inputs.lookback_days || '14' }}
+  SHARDS: ${{ inputs.shards || '4' }}   # 4 runners at once: public repos have free minutes
+  DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.p.outputs.list }}
+    steps:
+      - id: p
+        run: echo "list=$(python3 -c 'import json,sys; print(json.dumps(list(range(max(1,int(sys.argv[1]))))))' "$SHARDS")" >> "$GITHUB_OUTPUT"
+
+  transcribe:
+    needs: plan
+    runs-on: ubuntu-latest
+    # The repository is public, so its run logs are too: steps run through ci_quiet.py, which shows only
+    # "done" or "failed" (the transcription prints callers' numbers and what was said).
+    defaults:
+      run:
+        shell: python3 ci_quiet.py {0}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install ffmpeg
+        run: sudo apt-get install -y -qq --no-install-recommends ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg)
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+
+      - name: Cache Whisper model
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-${{ vars.WHISPER_MODEL || 'large-v3-turbo' }}
+
+      - name: Transcribe new call recordings
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python transcribe_calls.py
+
+  index:
+    # after a parallel (backlog) run, rebuild the daily index files once.
+    # The Claude review is done by a Claude scheduled task each morning.
+    needs: transcribe
+    if: ${{ always() && inputs.shards && inputs.shards != '1' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    # The repository is public, so its run logs are too: steps run through ci_quiet.py, which shows only
+    # "done" or "failed" (the transcription prints callers' numbers and what was said).
+    defaults:
+      run:
+        shell: python3 ci_quiet.py {0}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Rebuild daily indexes
+        env:
+          INDEX_ONLY: "1"
+        run: python transcribe_calls.py

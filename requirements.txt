@@ -1,0 +1,5 @@
+faster-whisper>=1.1.0
+# PyAV 19 removed an option faster-whisper still uses when decoding audio
+av<19
+requests>=2.31
+numpy
